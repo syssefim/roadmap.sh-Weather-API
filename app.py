@@ -25,7 +25,8 @@ CONTENT_TYPE = 'json'
 
 
 # Connect to Redis
-r = redis.Redis(host="localhost", port=6379, decode_responses=True)
+REDIS_CONN = os.getenv("REDIS_CONNECTION_STRING", "redis://localhost:6379/0")
+r = redis.Redis.from_url(REDIS_CONN, decode_responses=True)
 
 #Time to live value for redis cache
 CACHE_TTL = 1800
@@ -42,6 +43,17 @@ limiter = Limiter(
 
 
 
+class WeatherError(Exception):
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+@app.errorhandler(WeatherError)
+def handle_weather_error(e):
+    return jsonify({"error": e.message}), e.status
+
+
 
 
 
@@ -52,33 +64,26 @@ limiter = Limiter(
 def home():
     data = fetch_weather_data(LOCATION)
 
-    if data:            
-        return jsonify({
-            "location": f"{data['address']}",
-            "time": f"{data['currentConditions']['datetime']}",
-            "weather": f"{data['currentConditions']['conditions']}"
-            }), 200
-
-    else:
-        return jsonify({"message": "Could not retreive weather data at this time..."}), 400
+    return jsonify({
+        "location": f"{data['address']}",
+        "time": f"{data['currentConditions']['datetime']}",
+        "weather": f"{data['currentConditions']['conditions']}"
+        }), 200
     
+
 
 
 @app.route('/<location>')
 @limiter.limit("5 per minute")
 def city(location):
     data = fetch_weather_data(location)
-
-    if data:
-        return jsonify({
-            "location": f"{data['resolvedAddress']}",
-            "time": f"{data['currentConditions']['datetime']}",
-            "weather": f"{data['currentConditions']['conditions']}"
-            }), 200
-    else:
-        return jsonify({"message": "Could not retreive weather data at this time..."}), 400
-
-
+    
+    return jsonify({
+        "location": f"{data['resolvedAddress']}",
+        "time": f"{data['currentConditions']['datetime']}",
+        "weather": f"{data['currentConditions']['conditions']}"
+        }), 200
+    
 
 
 
@@ -95,36 +100,45 @@ def fetch_weather_data(location):
     url = f"{BASE_URL}{quote(location, safe='')}"
     params = {"unitGroup": UNIT_GROUP, "contentType": CONTENT_TYPE, "key": API_KEY}
 
-    weather_data = r.get(location)
-    #weather_data = None
+    # Check cache (skip it if Redis is down)
+    try:
+        cached = r.get(location)
+    except redis.exceptions.RedisError:
+        cached = None
+    if cached is not None:
+        print("Data retrieved from redis cache...")
+        return json.loads(cached)
 
-    if weather_data is None:
-        try:
-            # 1. Wrap the network call in a try/except block
-            response = requests.get(url, params=params, timeout=10)
-                        
-            # 2. Check for HTTP errors
-            response.raise_for_status() 
-            
-            weather_data = response.json()
-            
-            # Store in cache
-            r.set(weather_data['resolvedAddress'], json.dumps(weather_data), ex=CACHE_TTL)
-            print("Data received from API...")
-            
-            return weather_data
-            
-        except requests.exceptions.RequestException as e:
-            print(f"Network error: {type(e).__name__}")
-            return None
-            
-        except json.JSONDecodeError:
-            print("Error parsing data from API")
-            return None
-    else:
-        print('Data retreived from redis cache...')
-        return json.loads(weather_data)
+    # Call the API
+    try:
+        response = requests.get(url, params=params, timeout=10)
+        response.raise_for_status()
+        weather_data = response.json()
+    except requests.exceptions.Timeout:
+        raise WeatherError("Weather service timed out", 504)
+    except requests.exceptions.ConnectionError:
+        raise WeatherError("Weather service unavailable", 503)
+    except requests.exceptions.HTTPError as e:
+        code = e.response.status_code
+        if code == 400:
+            raise WeatherError(f"Invalid location: {location}", 404)
+        if code in (401, 403):
+            print("Visual Crossing rejected the API key")
+            raise WeatherError("Internal server error", 500)
+        if code == 429:
+            raise WeatherError("Weather service quota exceeded, try later", 503)
+        raise WeatherError("Weather service error", 502)
+    except ValueError:
+        raise WeatherError("Bad response from weather service", 502)
 
+    # Save to cache (don't fail if Redis is down)
+    try:
+        r.set(location, json.dumps(weather_data), ex=CACHE_TTL)
+    except redis.exceptions.RedisError:
+        pass
+    print("Data received from API...")
+
+    return weather_data
 
 
 

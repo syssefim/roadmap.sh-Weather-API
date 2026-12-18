@@ -1,4 +1,4 @@
-# <img src="roadmap.png" width="35" align="top" /> Caching Proxy
+# <img src="roadmap.png" width="35" align="top" /> Weather API
 
 Weather API project from [roadmap.sh](https://roadmap.sh/projects/weather-api-wrapper-service) Backend Developer Roadmap. 
 
